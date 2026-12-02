@@ -1,0 +1,6 @@
+#!/bin/bash
+if [ "$1" = neigh ] && [ "$2" = show ]; then
+    [ -e "$STUB_STATE/neigh/$3" ] && echo "$3 dev vmbr0 lladdr $(cat "$STUB_STATE/neigh/$3") REACHABLE"
+    exit 0
+fi
+exit 1

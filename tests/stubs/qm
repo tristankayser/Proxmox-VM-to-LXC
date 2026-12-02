@@ -1,0 +1,11 @@
+#!/bin/bash
+S=$STUB_STATE
+echo "qm $*" >> "$S/qm.log"
+case "$1" in
+    config)   [ "$2" = "$(cat "$S/qm_vmid" 2>/dev/null)" ] || { echo "VM $2 does not exist" >&2; exit 2; }
+              cat "$S/qm_config" ;;
+    status)   [ "$2" = "$(cat "$S/qm_vmid" 2>/dev/null)" ] || exit 2
+              echo "status: $(cat "$S/qm_status")" ;;
+    shutdown) echo stopped > "$S/qm_status"; rm -f "$S"/ping_up/* ;;
+    set)      ;;
+esac

@@ -1,251 +1,148 @@
 #!/bin/bash
-
 # -------------------------------------------------------------------------
-# bashconvert — non-interactive CLI frontend for the LXC converter
-# Requires: pct (Proxmox host), sshpass (if using password auth), iproute2
+# bashconvert — non-interactive CLI frontend for the VM/machine → LXC converter
+# Requires: pct (Proxmox host), sshpass (only for password auth), iproute2
 # -------------------------------------------------------------------------
+set -o pipefail
 
-if ! command -v pct &> /dev/null; then
-    echo "Error: 'pct' not found. This script must be run on the Proxmox host." >&2
-    exit 1
-fi
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# shellcheck source=lib/vm2lxc-lib.sh
+. "$SCRIPT_DIR/lib/vm2lxc-lib.sh"
 
-# -------------------------------------------------------------------------
 usage()
 {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Converts a running GNU/Linux machine into a Proxmox LXC container by pulling
-its filesystem over SSH and importing it with 'pct create'.
+Converts a running GNU/Linux machine (or Proxmox VM) into a Proxmox LXC
+container by pulling its filesystem over SSH and importing it with 'pct create'.
+Every archived path is checked in the new container; on any failure the
+container is destroyed again (the source is never modified).
 
-Required options:
+Required:
   -n|--name         <hostname>      LXC container hostname
-  -t|--target       <address>       Target machine SSH address (e.g. 192.168.1.50)
-  -i|--id           <vmid>          Proxmox container ID (e.g. 200)
-  -s|--root-size    <GB>            Root filesystem size in GB (e.g. 8)
+  -t|--target       <address>       Source machine SSH address
+  -i|--id           <ctid>          New Proxmox container ID
+  -s|--root-size    <GB>            Root filesystem size in GB
   -a|--ip           <ip|dhcp>       Container IP or 'dhcp'
-  -b|--bridge       <bridge>        Proxmox bridge interface (e.g. vmbr0)
-  -m|--memory       <MB>            Memory in MB (e.g. 512)
+  -b|--bridge       <bridge>        Proxmox bridge (e.g. vmbr0)
+  -m|--memory       <MB>            Memory in MB
   -d|--disk-storage <pool>          Proxmox storage pool (e.g. local-lvm)
-  -p|--password     <password>      Container root password (min. 5 chars)
 
-Optional:
-  -P|--port         <port>          Target SSH port (default: 22)
-  -S|--ssh-password <password>      SSH password (omit to use key-based auth)
-  -c|--cidr         <prefix>        Subnet prefix (default: 24, ignored for dhcp)
-  -g|--gateway      <ip>            Gateway IP (required for static IP)
-  -C|--cores        <n>             CPU cores (default: 1)
+Container access:
+  -p|--password     <password>      Set a new root password (min. 5 chars).
+                                    Omit to keep the source's /etc/shadow
+                                    (key-only setups).
+  -K|--ssh-public-keys <file>       authorized_keys file to add for root
+
+Source / SSH:
+  -P|--port         <port>          SSH port (default: 22)
+  -S|--ssh-password <password>      SSH password (omit for key-based auth)
+  -I|--ssh-identity <keyfile>       SSH private key to use
+     --source-vmid  <vmid>          Source is Proxmox VM <vmid> on this node:
+                                    honours the 'no-lxc' tag, takes the MAC
+                                    and onboot setting from its config
+     --stop-source                  Shut the source down after a successful
+                                    copy+verify, then start the CT
+                                    (disables the VM's onboot)
+
+Network:
+  -c|--cidr         <prefix>        Subnet prefix (default: 24)
+  -g|--gateway      <ip>            Gateway (required for static IP)
   -N|--nameserver   <ip>            DNS nameserver (default: 1.1.1.1)
-  -o|--ostype       <type>          OS type: debian, ubuntu, centos, fedora,
-                                    opensuse, archlinux, alpine, unmanaged
-                                    (default: unmanaged)
-  -u|--unprivileged                 Create unprivileged container (recommended)
+     --hwaddr       <auto|random|MAC>
+                                    MAC for eth0 (default: auto = keep the
+                                    source's MAC so DHCP keeps its lease)
+
+Container:
+  -C|--cores        <n>             CPU cores (default: 1)
+  -o|--ostype       <type>          debian|ubuntu|centos|fedora|opensuse|
+                                    archlinux|alpine|unmanaged (default: unmanaged)
+  -u|--unprivileged                 Unprivileged container (recommended)
+     --no-start                     Create and verify, but do not start
+
+Transfer:
+     --compress     <auto|none|gzip|zstd>
+                                    auto = zstd if available on both ends,
+                                    else none (gzip is slow on 1-core VMs)
+     --tmpdir       <dir>           Where the archive is staged (default: /var/tmp)
+     --exclude-docker               Do not copy /var/lib/docker, containerd,
+                                    podman data (old behaviour)
+     --skip-size-check              Do not abort when the data looks too big
+
+Verification:
+     --no-verify                    Skip the post-create file check
+     --verify-allow <glob>          Extra path (relative glob) that may be
+                                    missing in the CT; repeatable
+     --keep-on-failure              Keep the CT if verification fails
   -h|--help                         Show this help
 
 Examples:
-  # DHCP, unprivileged, key-based SSH auth:
-  $(basename "$0") -n myserver -t 192.168.1.50 -i 200 -s 8 \\
-    -a dhcp -b vmbr0 -m 512 -C 2 -d local-lvm -p secret -u
+  # Proxmox VM 109 → CT 211, keep MAC (same DHCP lease), key-only login:
+  $(basename "$0") -n n8n -t 192.168.1.50 -i 211 -s 16 -a dhcp -b vmbr0 \\
+    -m 2048 -C 2 -d local-lvm -o debian -u --source-vmid 109 --stop-source
 
-  # Static IP, password SSH auth:
+  # Static IP, password SSH auth, new root password:
   $(basename "$0") -n myserver -t 192.168.1.50 -i 200 -s 8 \\
-    -a 192.168.1.100 -c 24 -g 192.168.1.1 -b vmbr0 \\
-    -m 512 -C 2 -d local-lvm -p secret -S sshpass -o ubuntu -u
+    -a 192.168.1.50 -c 24 -g 192.168.1.1 -b vmbr0 -m 512 -d local-lvm \\
+    -p secret -S sshpass -o ubuntu -u
 EOF
 }
 
-# -------------------------------------------------------------------------
-# Filesystem collection — runs on the *target* machine via SSH.
-# Excludes volatile mounts and container/Docker runtime paths to prevent
-# "Cannot mknod" failures when Proxmox unpacks the archive into an
-# unprivileged namespace.
-# -------------------------------------------------------------------------
-collectFS()
-{
-    tar -czf - -C / \
-        --ignore-failed-read \
-        --warning=no-file-ignored \
-        --exclude="./sys" \
-        --exclude="./dev" \
-        --exclude="./run" \
-        --exclude="./proc" \
-        --exclude="./tmp" \
-        --exclude="./mnt" \
-        --exclude="./media" \
-        --exclude="./lost+found" \
-        --exclude="./var/tmp" \
-        --exclude="./var/cache/apt/archives" \
-        --exclude="./var/lib/docker" \
-        --exclude="./var/lib/containerd" \
-        --exclude="./var/lib/containers" \
-        --exclude="./var/lib/lxc" \
-        --exclude="./var/lib/lxd" \
-        --exclude="./var/lib/cni" \
-        --exclude="./var/snap" \
-        --exclude="./snap" \
-        --exclude="./run/docker" \
-        --exclude="./run/containerd" \
-        --exclude="*.log" \
-        --exclude="*.log.*" \
-        --exclude="*.gz" \
-        --exclude="*.sql" \
-        --exclude="./swap.img" \
-        --exclude="./swapfile" \
-        .
-}
+vm2lxc_defaults
 
-# -------------------------------------------------------------------------
-# Defaults
-port=22
-cidr=24
-cores=1
-nameserver="1.1.1.1"
-ostype="unmanaged"
-unprivileged=0
-
-# Parse options
 options=$(getopt \
-    -o hn:t:P:i:s:a:c:b:g:m:C:d:p:S:N:o:u \
-    -l help,name:,target:,port:,id:,root-size:,ip:,cidr:,bridge:,gateway:,memory:,cores:,disk-storage:,password:,ssh-password:,nameserver:,ostype:,unprivileged \
-    -- "$@") || { usage; exit 1; }
+    -o hn:t:P:i:s:a:c:b:g:m:C:d:p:S:N:o:uK:I: \
+    -l help,name:,target:,port:,id:,root-size:,ip:,cidr:,bridge:,gateway:,memory:,cores:,disk-storage:,password:,ssh-password:,nameserver:,ostype:,unprivileged,ssh-public-keys:,ssh-identity:,source-vmid:,stop-source,hwaddr:,no-start,compress:,tmpdir:,exclude-docker,skip-size-check,no-verify,verify-allow:,keep-on-failure \
+    -- "$@") || { usage >&2; exit 1; }
 
 eval set -- "$options"
 
 while true; do
     case "$1" in
         -h|--help)            usage; exit 0 ;;
-        -n|--name)            name="$2";        shift 2 ;;
-        -t|--target)          target="$2";      shift 2 ;;
-        -P|--port)            port="$2";        shift 2 ;;
-        -i|--id)              id="$2";          shift 2 ;;
-        -s|--root-size)       rootsize="$2";    shift 2 ;;
-        -a|--ip)              ip="$2";          shift 2 ;;
-        -c|--cidr)            cidr="$2";        shift 2 ;;
-        -b|--bridge)          bridge="$2";      shift 2 ;;
-        -g|--gateway)         gateway="$2";     shift 2 ;;
-        -m|--memory)          memory="$2";      shift 2 ;;
-        -C|--cores)           cores="$2";       shift 2 ;;
-        -d|--disk-storage)    storage="$2";     shift 2 ;;
-        -p|--password)        password="$2";    shift 2 ;;
-        -S|--ssh-password)    passwordSSH="$2"; shift 2 ;;
-        -N|--nameserver)      nameserver="$2";  shift 2 ;;
-        -o|--ostype)          ostype="$2";      shift 2 ;;
-        -u|--unprivileged)    unprivileged=1;   shift ;;
+        -n|--name)            name="$2";            shift 2 ;;
+        -t|--target)          target="$2";          shift 2 ;;
+        -P|--port)            port="$2";            shift 2 ;;
+        -i|--id)              id="$2";              shift 2 ;;
+        -s|--root-size)       rootsize="$2";        shift 2 ;;
+        -a|--ip)              ip="$2";              shift 2 ;;
+        -c|--cidr)            cidr="$2";            shift 2 ;;
+        -b|--bridge)          bridge="$2";          shift 2 ;;
+        -g|--gateway)         gateway="$2";         shift 2 ;;
+        -m|--memory)          memory="$2";          shift 2 ;;
+        -C|--cores)           cores="$2";           shift 2 ;;
+        -d|--disk-storage)    storage="$2";         shift 2 ;;
+        -p|--password)        password="$2";        shift 2 ;;
+        -S|--ssh-password)    ssh_password="$2";    shift 2 ;;
+        -I|--ssh-identity)    ssh_identity="$2";    shift 2 ;;
+        -K|--ssh-public-keys) ssh_public_keys="$2"; shift 2 ;;
+        -N|--nameserver)      nameserver="$2";      shift 2 ;;
+        -o|--ostype)          ostype="$2";          shift 2 ;;
+        -u|--unprivileged)    unprivileged=1;       shift ;;
+        --source-vmid)        source_vmid="$2";     shift 2 ;;
+        --stop-source)        stop_source=1;        shift ;;
+        --hwaddr)             hwaddr="$2";          shift 2 ;;
+        --no-start)           start_ct=0;           shift ;;
+        --compress)           compress="$2";        shift 2 ;;
+        --tmpdir)             tmpdir="$2";          shift 2 ;;
+        --exclude-docker)     exclude_docker=1;     shift ;;
+        --skip-size-check)    skip_size_check=1;    shift ;;
+        --no-verify)          verify=0;             shift ;;
+        --verify-allow)       verify_allow+=("$2"); shift 2 ;;
+        --keep-on-failure)    keep_on_failure=1;    shift ;;
         --)                   shift; break ;;
-        *)                    echo "Unknown option: $1" >&2; usage; exit 1 ;;
+        *)                    echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
 
-# -------------------------------------------------------------------------
-# Validate
-missing=()
-[ -z "$name" ]     && missing+=("--name")
-[ -z "$target" ]   && missing+=("--target")
-[ -z "$id" ]       && missing+=("--id")
-[ -z "$rootsize" ] && missing+=("--root-size")
-[ -z "$ip" ]       && missing+=("--ip")
-[ -z "$bridge" ]   && missing+=("--bridge")
-[ -z "$memory" ]   && missing+=("--memory")
-[ -z "$storage" ]  && missing+=("--disk-storage")
-[ -z "$password" ] && missing+=("--password")
-
-if [ "$ip" != "dhcp" ] && [ -z "$gateway" ]; then
-    missing+=("--gateway (required for static IP)")
+if ! command -v pct &> /dev/null; then
+    echo "Error: 'pct' not found. This script must be run on the Proxmox host." >&2
+    exit 1
 fi
-
-if [ ${#missing[@]} -gt 0 ]; then
-    echo "Error: Missing required parameters:" >&2
-    printf '  %s\n' "${missing[@]}" >&2
-    echo "" >&2
-    usage
+if [ "$(id -u)" != 0 ]; then
+    echo "Error: must run as root on the Proxmox host." >&2
     exit 1
 fi
 
-if [ "${#password}" -lt 5 ]; then
-    echo "Error: --password must be at least 5 characters." >&2
-    exit 1
-fi
-
-# -------------------------------------------------------------------------
-# Ensure sshpass is available when a password is provided
-if [ -n "$passwordSSH" ] && ! command -v sshpass &> /dev/null; then
-    echo "Installing sshpass..."
-    apt-get install -y sshpass
-    if [ $? -ne 0 ]; then
-        echo "Error: Failed to install sshpass." >&2
-        exit 1
-    fi
-fi
-
-# -------------------------------------------------------------------------
-# Build net0 string
-if [ "$ip" = "dhcp" ]; then
-    net_param="name=eth0,bridge=${bridge},ip=dhcp"
-else
-    net_param="name=eth0,bridge=${bridge},ip=${ip}/${cidr},gw=${gateway}"
-fi
-
-# -------------------------------------------------------------------------
-# Pull filesystem
-tmpfile=$(mktemp /tmp/lxc-convert-XXXXXX.tar.gz)
-trap 'rm -f "$tmpfile"' EXIT
-
-echo "[1/2] Pulling filesystem from root@${target}:${port} ..."
-echo "      (excludes: docker, containerd, snap, tmp, dev, proc, sys, run, mnt)"
-
-if [ -n "$passwordSSH" ]; then
-    sshpass -p "$passwordSSH" ssh \
-        -p "$port" \
-        -o StrictHostKeyChecking=no \
-        -o ConnectTimeout=15 \
-        "root@$target" \
-        "$(declare -f collectFS); collectFS" > "$tmpfile"
-else
-    ssh \
-        -p "$port" \
-        -o StrictHostKeyChecking=no \
-        -o ConnectTimeout=15 \
-        "root@$target" \
-        "$(declare -f collectFS); collectFS" > "$tmpfile"
-fi
-
-rc=$?
-if [ $rc -ne 0 ] || [ ! -s "$tmpfile" ]; then
-    echo "Error: Failed to pull filesystem from $target (ssh exit $rc)." >&2
-    echo "       Check: SSH credentials, PermitRootLogin yes, connectivity." >&2
-    exit 1
-fi
-
-size_human=$(du -sh "$tmpfile" 2>/dev/null | cut -f1)
-echo "      Archive size: ${size_human}"
-
-# -------------------------------------------------------------------------
-# Create the container
-echo "[2/2] Creating LXC container $id ($name) ..."
-
-pct create "$id" "$tmpfile" \
-    --description "Converted LXC — source: $target" \
-    --hostname "$name" \
-    --ostype "$ostype" \
-    --features nesting=1 \
-    --memory "$memory" \
-    --cores "$cores" \
-    --nameserver "$nameserver" \
-    --net0 "$net_param" \
-    --unprivileged "$unprivileged" \
-    --rootfs "${storage}:${rootsize}" \
-    --password "$password" \
-    --start 1
-
-rc=$?
-if [ $rc -eq 0 ]; then
-    echo ""
-    echo "Success: Container $id ($name) created and started."
-    echo "         Connect: pct enter $id"
-else
-    echo ""
-    echo "Error: pct create failed (exit code $rc)." >&2
-    echo "       Check: journalctl -u pvedaemon  or the Proxmox web UI Tasks tab." >&2
-    exit $rc
-fi
+vm2lxc_run

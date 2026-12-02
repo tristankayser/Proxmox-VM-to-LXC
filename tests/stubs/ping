@@ -1,0 +1,3 @@
+#!/bin/bash
+for a; do :; done   # last argument is the host
+[ -e "$STUB_STATE/ping_up/$a" ]

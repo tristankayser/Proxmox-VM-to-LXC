@@ -1,0 +1,5 @@
+#!/bin/bash
+[ "$1" = "-e" ] && shift
+[ -z "$SSHPASS" ] && { echo "sshpass stub: SSHPASS not set" >&2; exit 2; }
+[ -e "$STUB_STATE/bad_password" ] && exit 5
+exec "$@"

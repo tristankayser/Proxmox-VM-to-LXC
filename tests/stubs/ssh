@@ -1,0 +1,15 @@
+#!/bin/bash
+# Test stub: runs the "remote" command locally with dash (POSIX check).
+a="$*"; printf 'ssh %s\n' "${a//$'\n'/ }" >> "$STUB_STATE/ssh.log"
+if [ -e "$STUB_STATE/ssh_fail" ]; then echo "ssh: connect: Connection timed out" >&2; exit 255; fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p|-o|-i) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+shift   # user@host
+cmd="$*"
+if [[ $cmd == *VM2LXC_PROBE* ]]; then cat "$STUB_STATE/probe"; exit 0; fi
+exec dash -c "$cmd"

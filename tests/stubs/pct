@@ -1,0 +1,31 @@
+#!/bin/bash
+S=$STUB_STATE
+echo "pct $*" >> "$S/pct.log"
+cmd=$1; id=$2; root="$S/ct/$id/rootfs"
+case "$cmd" in
+    status)  [ -d "$S/ct/$id" ] || { echo "Configuration file 'nodes/pve/lxc/$id.conf' does not exist" >&2; exit 2; }
+             if [ -e "$S/ct/$id/running" ]; then echo "status: running"; else echo "status: stopped"; fi ;;
+    create)  archive=$3; shift 3
+             printf '%s\n' "$@" > "$S/pct_create.args"
+             [ -d "$S/ct/$id" ] && { echo "CT $id already exists" >&2; exit 1; }
+             mkdir -p "$root"
+             # emulate an unprivileged extract: device nodes other than 0:0 whiteouts fail
+             bad=$(tar -tvf "$archive" | awk '$1 ~ /^[bc]/ && $3 != "0,0"')
+             if [ -n "$bad" ]; then
+                 echo "tar: Cannot mknod: Operation not permitted: $bad" >&2
+                 rm -rf "$S/ct/$id"; exit 1
+             fi
+             tar -xpf "$archive" -C "$root" --numeric-owner --exclude './dev/*' || { rm -rf "$S/ct/$id"; exit 1; }
+             # what Proxmox does to a fresh CT
+             : > "$root/etc/machine-id"
+             rm -f "$root/var/lib/dbus/machine-id" "$root/etc/systemd/system/getty.target.wants/getty@tty1.service"
+             echo "$id-host" > "$root/etc/hostname"
+             [ -n "$STUB_DROP" ] && rm -rf "${root:?}/$STUB_DROP"
+             [ -e "$S/create_fail" ] && exit 1
+             exit 0 ;;
+    mount)   echo "mounted CT $id in '$root'" ;;
+    unmount) ;;
+    start)   touch "$S/ct/$id/running" ;;
+    destroy) rm -rf "${S:?}/ct/$id" ;;
+    *) echo "pct stub: unsupported $cmd" >&2; exit 1 ;;
+esac
